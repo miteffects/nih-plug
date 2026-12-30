@@ -21,7 +21,7 @@ use super::ara::{IPlugInEntryPoint, IPlugInEntryPoint2};
 use vst3_sys::VST3;
 use widestring::U16CStr;
 
-use super::inner::{ProcessEvent, WrapperInner};
+use super::inner::{ProcessEvent, Task, WrapperInner};
 use super::note_expressions::{self, NoteExpressionController};
 use super::util::{
     u16strlcpy, VstPtr, VST3_MIDI_CCS, VST3_MIDI_NUM_PARAMS, VST3_MIDI_PARAMS_START,
@@ -69,12 +69,21 @@ impl<P: Vst3Plugin> Drop for Wrapper<P> {
 }
 
 impl<P: Vst3Plugin> IPluginBase for Wrapper<P> {
-    unsafe fn initialize(&self, _context: *mut c_void) -> tresult {
-        // We currently don't need or allow any initialization logic
+    unsafe fn initialize(&self, context: *mut c_void) -> tresult {
+        if !context.is_null() {
+            let inner = Arc::downgrade(&self.inner);
+            P::vst3_host(self.inner.extension_context as *const c_void, context, Arc::new(move |task| {
+                if let Some(inner) = inner.upgrade() {
+                    let task_posted = inner.schedule_gui(Task::PluginTask(task));
+                    nih_debug_assert!(task_posted, "The task queue is full, dropping task...");
+                }
+            }));
+        }
         kResultOk
     }
 
     unsafe fn terminate(&self) -> tresult {
+        P::vst3_host_gone(self.inner.extension_context as *const c_void);
         kResultOk
     }
 }

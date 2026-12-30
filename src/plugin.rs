@@ -17,6 +17,11 @@ pub mod vst3;
 /// they can be deferred for later to avoid blocking realtime contexts.
 pub type TaskExecutor<P> = Box<dyn Fn(<P as Plugin>::BackgroundTask) + Send>;
 
+/// Runs a task on the main thread, for a plugin that was handed the host itself
+/// ([`vst3::Vst3Plugin::vst3_host()`], [`clap::ClapPlugin::clap_host()`]). Does nothing once the
+/// instance is gone.
+pub type MainThread<P> = std::sync::Arc<dyn Fn(<P as Plugin>::BackgroundTask) + Send + Sync>;
+
 /// The main plugin trait covering functionality common across most plugin formats. Most formats
 /// also have another trait with more specific data and functionality that needs to be implemented
 /// before the plugin can be exported to that format. The wrappers will use this to expose the

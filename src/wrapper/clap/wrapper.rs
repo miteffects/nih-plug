@@ -1903,6 +1903,14 @@ impl<P: ClapPlugin> Wrapper<P> {
             wrapper.report_track_info();
         }
 
+        let this = wrapper.this.borrow().clone();
+        P::clap_host(wrapper.extension_context as *const c_void, (&*wrapper.host_callback as *const clap_host).cast(), Arc::new(move |task| {
+            if let Some(wrapper) = this.upgrade() {
+                let task_posted = wrapper.schedule_gui(Task::PluginTask(task));
+                nih_debug_assert!(task_posted, "The task queue is full, dropping task...");
+            }
+        }));
+
         true
     }
 
@@ -1946,6 +1954,7 @@ impl<P: ClapPlugin> Wrapper<P> {
     unsafe extern "C" fn destroy(plugin: *const clap_plugin) {
         assert!(!plugin.is_null() && !(*plugin).plugin_data.is_null());
         let this = Arc::from_raw((*plugin).plugin_data as *mut Self);
+        P::clap_host_gone(this.extension_context as *const c_void);
         nih_debug_assert_eq!(Arc::strong_count(&this), 1);
 
         drop(this);

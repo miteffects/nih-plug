@@ -42,6 +42,19 @@ pub trait ClapPlugin: Plugin {
         std::ptr::null()
     }
 
+    /// The host (a `clap_host`, valid until [`Self::clap_host_gone()`]), at `init()`, when its
+    /// extensions may be asked for. `main` runs a task ([`Plugin::task_executor()`]) on the main
+    /// thread and does not keep the instance alive. `context` is this instance's
+    /// [`Self::clap_extension_context()`]. Called on the main thread.
+    fn clap_host(context: *const std::ffi::c_void, host: *const std::ffi::c_void, main: super::MainThread<Self>) {
+        let _ = (context, host, main);
+    }
+
+    /// The instance is about to be destroyed.
+    fn clap_host_gone(context: *const std::ffi::c_void) {
+        let _ = context;
+    }
+
     /// Called once, when the wrapper is made: what [`crate::wrapper::clap::extension_context()`]
     /// returns for this instance (typically `Arc::as_ptr` of state the plugin keeps alive for its
     /// own life).

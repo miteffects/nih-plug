@@ -18,6 +18,20 @@ pub trait Vst3Plugin: Plugin {
     /// projects and presets can be shared between platforms. This should not be overridden.
     const PLATFORM_VST3_CLASS_ID: [u8; 16] = swap_vst3_uid_byte_order(Self::VST3_CLASS_ID);
 
+    /// The host's context (an `FUnknown`, borrowed), as `IPluginBase::initialize()` got it: a plugin
+    /// may ask it for a host's own interfaces. `main` runs a task ([`Plugin::task_executor()`]) on
+    /// the main thread and does not keep the instance alive; on Linux that is only the host's
+    /// thread while the editor is open, so check. `context` is this instance's
+    /// [`Self::vst3_extension_context()`]. Called on the main thread.
+    fn vst3_host(context: *const std::ffi::c_void, host: *mut std::ffi::c_void, main: super::MainThread<Self>) {
+        let _ = (context, host, main);
+    }
+
+    /// `IPluginBase::terminate()`: whatever was taken from the host is to be let go now.
+    fn vst3_host_gone(context: *const std::ffi::c_void) {
+        let _ = context;
+    }
+
     /// ARA 2: the plugin's `ARAFactory` (a pointer it keeps alive for the program's life), or null
     /// for a plugin without ARA. When set, the factory also lists an "ARA Main Factory Class" and
     /// the component answers `ARA::IPlugInEntryPoint` and `IPlugInEntryPoint2`.
