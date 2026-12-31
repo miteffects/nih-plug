@@ -85,12 +85,13 @@ pub struct BufferConfig {
     /// sized buffers up to this size, or between the minimum and the maximum buffer size if both
     /// are set.
     pub max_buffer_size: u32,
-    /// The current processing mode. The host will reinitialize the plugin any time this changes.
+    /// The current processing mode. Not every host reinitializes the plugin when this changes: see
+    /// [`Plugin::process_mode_changed()`][crate::prelude::Plugin::process_mode_changed()].
     pub process_mode: ProcessMode,
 }
 
-/// The plugin's current processing mode. Exposed through [`BufferConfig::process_mode`]. The host
-/// will reinitialize the plugin whenever this changes.
+/// The plugin's current processing mode. Exposed through [`BufferConfig::process_mode`] and
+/// [`Plugin::process_mode_changed()`][crate::prelude::Plugin::process_mode_changed()].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessMode {
     /// The plugin is processing audio in real time at a fixed rate.

@@ -77,6 +77,10 @@ pub(crate) struct WrapperInner<P: Vst3Plugin> {
     pub current_buffer_config: AtomicCell<Option<BufferConfig>>,
     /// The current audio processing mode. Set in `IAudioProcessor::setup_processing()`.
     pub current_process_mode: AtomicCell<ProcessMode>,
+    /// The mode the plugin knows of.
+    pub told_process_mode: AtomicCell<ProcessMode>,
+    /// The mode the last block came with (`ProcessData::processMode`).
+    pub block_process_mode: AtomicCell<i32>,
     /// The last process status returned by the plugin. This is used for tail handling.
     pub last_process_status: AtomicCell<ProcessStatus>,
     /// The current latency in samples, as set by the plugin through the [`InitContext`] and the
@@ -190,6 +194,14 @@ pub enum ProcessEvent<P: Plugin> {
 }
 
 impl<P: Vst3Plugin> WrapperInner<P> {
+    /// Tells the plugin of a process mode it was not initialized with. On the audio thread.
+    pub fn tell_process_mode(&self, plugin: &mut P) {
+        let mode = self.current_process_mode.load();
+        if self.told_process_mode.swap(mode) != mode {
+            plugin.process_mode_changed(mode);
+        }
+    }
+
     #[allow(unused_unsafe)]
     pub fn new() -> Arc<Self> {
         let mut plugin = P::default();
@@ -305,6 +317,8 @@ impl<P: Vst3Plugin> WrapperInner<P> {
             ),
             current_buffer_config: AtomicCell::new(None),
             current_process_mode: AtomicCell::new(ProcessMode::Realtime),
+            told_process_mode: AtomicCell::new(ProcessMode::Realtime),
+            block_process_mode: AtomicCell::new(0),
             last_process_status: AtomicCell::new(ProcessStatus::Normal),
             current_latency: AtomicU32::new(0),
             // This is initialized just before calling `Plugin::initialize()` so that during the
@@ -582,6 +596,7 @@ impl<P: Vst3Plugin> WrapperInner<P> {
             // NOTE: This needs to be dropped after the `plugin` lock to avoid deadlocks
             let mut init_context = self.make_init_context();
             let mut plugin = self.plugin.lock();
+            self.told_process_mode.store(buffer_config.process_mode);
 
             // See above
             success = permit_alloc(|| {

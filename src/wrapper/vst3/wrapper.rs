@@ -88,6 +88,19 @@ impl<P: Vst3Plugin> IPluginBase for Wrapper<P> {
     }
 }
 
+/// The process mode a host means by `mode`.
+fn process_mode(mode: i32) -> ProcessMode {
+    match mode {
+        n if n == ProcessModes::kRealtime as i32 => ProcessMode::Realtime,
+        n if n == ProcessModes::kPrefetch as i32 => ProcessMode::Buffered,
+        n if n == ProcessModes::kOffline as i32 => ProcessMode::Offline,
+        n => {
+            nih_debug_assert_failure!("Unknown rendering mode '{}', defaulting to realtime", n);
+            ProcessMode::Realtime
+        }
+    }
+}
+
 impl<P: Vst3Plugin> IComponent for Wrapper<P> {
     unsafe fn get_controller_class_id(&self, _tuid: *mut vst3_sys::IID) -> tresult {
         // We won't separate the edit controller to keep the implementation a bit smaller
@@ -396,6 +409,7 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
                 let mut init_context = self.inner.make_init_context();
                 let audio_io_layout = self.inner.current_audio_io_layout.load();
                 let mut plugin = self.inner.plugin.lock();
+                self.inner.told_process_mode.store(buffer_config.process_mode);
                 if plugin.initialize(&audio_io_layout, &buffer_config, &mut init_context) {
                     // NOTE: We don't call `Plugin::reset()` here. The call is done in `set_process()`
                     //       instead. Otherwise we would call the function twice, and `set_process()` needs
@@ -884,15 +898,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
             vst3_sys::vst::SymbolicSampleSizes::kSample32 as i32
         );
 
-        let mode = match setup.process_mode {
-            n if n == ProcessModes::kRealtime as i32 => ProcessMode::Realtime,
-            n if n == ProcessModes::kPrefetch as i32 => ProcessMode::Buffered,
-            n if n == ProcessModes::kOffline as i32 => ProcessMode::Offline,
-            n => {
-                nih_debug_assert_failure!("Unknown rendering mode '{}', defaulting to realtime", n);
-                ProcessMode::Realtime
-            }
-        };
+        let mode = process_mode(setup.process_mode);
         self.inner.current_process_mode.store(mode);
 
         // This is needed when activating the plugin and when restoring state. After the mode is
@@ -937,7 +943,10 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                 }
             };
 
-            process_wrapper(|| plugin.reset());
+            process_wrapper(|| {
+                self.inner.tell_process_mode(&mut plugin);
+                plugin.reset();
+            });
         }
 
         // We don't have any special handling for suspending and resuming plugins, yet
@@ -954,6 +963,12 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
         process_wrapper(|| {
             // We need to handle incoming automation first
             let data = &*data;
+            // REAPER renders without another `setupProcessing()`: only the blocks say so. A change
+            // counts, not the value: a host may leave it at 0 whatever it set up.
+            if self.inner.block_process_mode.swap(data.process_mode) != data.process_mode {
+                let mode = process_mode(data.process_mode);
+                self.inner.current_process_mode.store(mode);
+            }
             let sample_rate = self
                 .inner
                 .current_buffer_config
@@ -1409,6 +1424,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
                         // NOTE: `parking_lot`'s mutexes sometimes allocate because of their use of
                         //       thread locals
                         let mut plugin = permit_alloc(|| self.inner.plugin.lock());
+                        self.inner.tell_process_mode(&mut plugin);
                         let mut aux = AuxiliaryBuffers {
                             inputs: buffers.aux_inputs,
                             outputs: buffers.aux_outputs,

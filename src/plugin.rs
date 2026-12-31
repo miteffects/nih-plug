@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use crate::prelude::{
-    AsyncExecutor, AudioIOLayout, AuxiliaryBuffers, Buffer, BufferConfig, Editor, InitContext,
+    AsyncExecutor, AudioIOLayout, AuxiliaryBuffers, Buffer, BufferConfig, ProcessMode, Editor, InitContext,
     MidiConfig, Params, PluginState, ProcessContext, SysExMessage,
 };
 
@@ -223,6 +223,13 @@ pub trait Plugin: Default + Send + 'static {
     ) -> bool {
         true
     }
+
+    /// The host has switched to `mode` without initializing the plugin again (REAPER does, when a
+    /// render begins and when it ends). Called on the audio thread, before the next
+    /// [`reset()`][Self::reset()] or [`process()`][Self::process()], whichever comes first: no
+    /// allocations here either. The mode at [`initialize()`][Self::initialize()] is in its
+    /// [`BufferConfig`] and not repeated here.
+    fn process_mode_changed(&mut self, mode: ProcessMode) {}
 
     /// Clear internal state such as filters and envelopes. This is always called after
     /// [`initialize()`][Self::initialize()], and it may also be called at any other time from the

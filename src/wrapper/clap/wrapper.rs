@@ -147,6 +147,8 @@ pub struct Wrapper<P: ClapPlugin> {
     current_buffer_config: AtomicCell<Option<BufferConfig>>,
     /// The current audio processing mode. Set through the render extension. Defaults to realtime.
     pub current_process_mode: AtomicCell<ProcessMode>,
+    /// The mode the plugin knows of.
+    told_process_mode: AtomicCell<ProcessMode>,
     /// The incoming events for the plugin, if `P::MIDI_INPUT` is set to `MidiConfig::Basic` or
     /// higher.
     ///
@@ -444,6 +446,14 @@ impl<P: ClapPlugin> MainThreadExecutor<Task<P>> for Wrapper<P> {
 }
 
 impl<P: ClapPlugin> Wrapper<P> {
+    /// Tells the plugin of a process mode it was not initialized with. On the audio thread.
+    pub fn tell_process_mode(&self, plugin: &mut P) {
+        let mode = self.current_process_mode.load();
+        if self.told_process_mode.swap(mode) != mode {
+            plugin.process_mode_changed(mode);
+        }
+    }
+
     /// # Safety
     ///
     /// `host_callback` needs to outlive the returned object.
@@ -574,6 +584,7 @@ impl<P: ClapPlugin> Wrapper<P> {
             ),
             current_buffer_config: AtomicCell::new(None),
             current_process_mode: AtomicCell::new(ProcessMode::Realtime),
+            told_process_mode: AtomicCell::new(ProcessMode::Realtime),
             input_events: AtomicRefCell::new(VecDeque::with_capacity(512)),
             output_events: AtomicRefCell::new(VecDeque::with_capacity(512)),
             last_process_status: AtomicCell::new(ProcessStatus::Normal),
@@ -1840,6 +1851,7 @@ impl<P: ClapPlugin> Wrapper<P> {
             // NOTE: This needs to be dropped after the `plugin` lock to avoid deadlocks
             let mut init_context = self.make_init_context();
             let mut plugin = self.plugin.lock();
+            self.told_process_mode.store(buffer_config.process_mode);
 
             // See above
             success = permit_alloc(|| {
@@ -1988,6 +2000,7 @@ impl<P: ClapPlugin> Wrapper<P> {
         // NOTE: This needs to be dropped after the `plugin` lock to avoid deadlocks
         let mut init_context = wrapper.make_init_context();
         let mut plugin = wrapper.plugin.lock();
+        wrapper.told_process_mode.store(buffer_config.process_mode);
         wrapper.is_activating.store(true, Ordering::SeqCst);
         let initialized = plugin.initialize(&audio_io_layout, &buffer_config, &mut init_context);
         wrapper.is_activating.store(false, Ordering::SeqCst);
@@ -2044,7 +2057,11 @@ impl<P: ClapPlugin> Wrapper<P> {
 
         // To be consistent with the VST3 wrapper, we'll also reset the buffers here in addition to
         // the dedicated `reset()` function.
-        process_wrapper(|| wrapper.plugin.lock().reset());
+        process_wrapper(|| {
+            let mut plugin = wrapper.plugin.lock();
+            wrapper.tell_process_mode(&mut plugin);
+            plugin.reset();
+        });
 
         true
     }
@@ -2060,7 +2077,11 @@ impl<P: ClapPlugin> Wrapper<P> {
         check_null_ptr!((), plugin, (*plugin).plugin_data);
         let wrapper = &*((*plugin).plugin_data as *const Self);
 
-        process_wrapper(|| wrapper.plugin.lock().reset());
+        process_wrapper(|| {
+            let mut plugin = wrapper.plugin.lock();
+            wrapper.tell_process_mode(&mut plugin);
+            plugin.reset();
+        });
     }
 
     unsafe extern "C" fn process(
@@ -2352,6 +2373,7 @@ impl<P: ClapPlugin> Wrapper<P> {
 
                 let result = if buffer_is_valid {
                     let mut plugin = wrapper.plugin.lock();
+                    wrapper.tell_process_mode(&mut plugin);
                     // SAFETY: Shortening these borrows is safe as even if the plugin overwrites the
                     //         slices (which it cannot do without using unsafe code), then they
                     //         would still be reset on the next iteration
