@@ -2,7 +2,6 @@ use atomic_refcell::AtomicRefMut;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use vst3_sys::vst::IComponentHandler;
 
 use crate::prelude::{
@@ -48,7 +47,9 @@ pub(crate) struct WrapperProcessContext<'a, P: Vst3Plugin> {
 /// [`Editor::spawn()`][crate::prelude::Editor::spawn()] so it can interact with the rest of the plugin and
 /// with the host for things like setting parameters.
 pub(crate) struct WrapperGuiContext<P: Vst3Plugin> {
-    pub(super) inner: Arc<WrapperInner<P>>,
+    /// Weak: a plugin may keep its `GuiContext` (to be edited from elsewhere, say), and with a
+    /// strong reference it would keep itself alive for good.
+    pub(super) inner: std::sync::Weak<WrapperInner<P>>,
     #[cfg(debug_assertions)]
     pub(super) param_gesture_checker:
         atomic_refcell::AtomicRefCell<crate::wrapper::util::context_checks::ParamGestureChecker>,
@@ -124,7 +125,10 @@ impl<P: Vst3Plugin> GuiContext for WrapperGuiContext<P> {
     }
 
     fn request_resize(&self) -> bool {
-        let task_posted = self.inner.schedule_gui(Task::RequestResize);
+        let Some(inner) = self.inner.upgrade() else {
+            return false;
+        };
+        let task_posted = inner.schedule_gui(Task::RequestResize);
         nih_debug_assert!(task_posted, "The task queue is full, dropping task...");
 
         // TODO: We don't handle resize request failures right now. In practice this should however
@@ -135,8 +139,12 @@ impl<P: Vst3Plugin> GuiContext for WrapperGuiContext<P> {
     // All of these functions are supposed to be called from the main thread, so we'll put some
     // trust in the caller and assume that this is indeed the case
     unsafe fn raw_begin_set_parameter(&self, param: ParamPtr) {
-        match &*self.inner.component_handler.borrow() {
-            Some(handler) => match self.inner.param_ptr_to_hash.get(&param) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let handler = inner.component_handler.borrow();
+        match &*handler {
+            Some(handler) => match inner.param_ptr_to_hash.get(&param) {
                 Some(hash) => {
                     handler.begin_edit(*hash);
                 }
@@ -146,7 +154,7 @@ impl<P: Vst3Plugin> GuiContext for WrapperGuiContext<P> {
         }
 
         #[cfg(debug_assertions)]
-        match self.inner.param_id_from_ptr(param) {
+        match inner.param_id_from_ptr(param) {
             Some(param_id) => self
                 .param_gesture_checker
                 .borrow_mut()
@@ -158,8 +166,12 @@ impl<P: Vst3Plugin> GuiContext for WrapperGuiContext<P> {
     }
 
     unsafe fn raw_set_parameter_normalized(&self, param: ParamPtr, normalized: f32) {
-        match &*self.inner.component_handler.borrow() {
-            Some(handler) => match self.inner.param_ptr_to_hash.get(&param) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let handler = inner.component_handler.borrow();
+        match &*handler {
+            Some(handler) => match inner.param_ptr_to_hash.get(&param) {
                 Some(hash) => {
                     // Only update the parameters manually if the host is not processing audio. If
                     // the plugin is currently processing audio, the host will pass this change back
@@ -168,11 +180,11 @@ impl<P: Vst3Plugin> GuiContext for WrapperGuiContext<P> {
                     // FIXME: So this doesn't work for REAPER, because they just silently stop
                     //        processing audio when you bypass the plugin. Great. We can add a time
                     //        based heuristic to work around this in the meantime.
-                    if !self.inner.is_processing.load(Ordering::SeqCst) {
-                        self.inner.set_normalized_value_by_hash(
+                    if !inner.is_processing.load(Ordering::SeqCst) {
+                        inner.set_normalized_value_by_hash(
                             *hash,
                             normalized,
-                            self.inner
+                            inner
                                 .current_buffer_config
                                 .load()
                                 .map(|c| c.sample_rate),
@@ -187,7 +199,7 @@ impl<P: Vst3Plugin> GuiContext for WrapperGuiContext<P> {
         }
 
         #[cfg(debug_assertions)]
-        match self.inner.param_id_from_ptr(param) {
+        match inner.param_id_from_ptr(param) {
             Some(param_id) => self
                 .param_gesture_checker
                 .borrow_mut()
@@ -199,8 +211,12 @@ impl<P: Vst3Plugin> GuiContext for WrapperGuiContext<P> {
     }
 
     unsafe fn raw_end_set_parameter(&self, param: ParamPtr) {
-        match &*self.inner.component_handler.borrow() {
-            Some(handler) => match self.inner.param_ptr_to_hash.get(&param) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let handler = inner.component_handler.borrow();
+        match &*handler {
+            Some(handler) => match inner.param_ptr_to_hash.get(&param) {
                 Some(hash) => {
                     handler.end_edit(*hash);
                 }
@@ -210,7 +226,7 @@ impl<P: Vst3Plugin> GuiContext for WrapperGuiContext<P> {
         }
 
         #[cfg(debug_assertions)]
-        match self.inner.param_id_from_ptr(param) {
+        match inner.param_id_from_ptr(param) {
             Some(param_id) => self
                 .param_gesture_checker
                 .borrow_mut()
@@ -222,10 +238,20 @@ impl<P: Vst3Plugin> GuiContext for WrapperGuiContext<P> {
     }
 
     fn get_state(&self) -> PluginState {
-        self.inner.get_state_object()
+        let Some(inner) = self.inner.upgrade() else {
+            return PluginState {
+                version: String::new(),
+                params: Default::default(),
+                fields: Default::default(),
+            };
+        };
+        inner.get_state_object()
     }
 
     fn set_state(&self, state: PluginState) {
-        self.inner.set_state_object_from_gui(state)
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        inner.set_state_object_from_gui(state)
     }
 }

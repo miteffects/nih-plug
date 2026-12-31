@@ -585,7 +585,7 @@ impl<P: Plugin, B: Backend<P>> Wrapper<P, B> {
 
     fn make_gui_context(self: Arc<Self>) -> Arc<WrapperGuiContext<P, B>> {
         Arc::new(WrapperGuiContext {
-            wrapper: self,
+            wrapper: Arc::downgrade(&self),
             #[cfg(debug_assertions)]
             param_gesture_checker: Default::default(),
         })

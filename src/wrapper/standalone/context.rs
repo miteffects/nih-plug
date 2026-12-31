@@ -1,4 +1,3 @@
-use std::sync::Arc;
 
 use super::backend::Backend;
 use super::wrapper::{Task, Wrapper};
@@ -30,7 +29,9 @@ pub(crate) struct WrapperProcessContext<'a, P: Plugin, B: Backend<P>> {
 /// [`Editor::spawn()`][crate::prelude::Editor::spawn()] so it can interact with the rest of the plugin and
 /// with the host for things like setting parameters.
 pub(crate) struct WrapperGuiContext<P: Plugin, B: Backend<P>> {
-    pub(super) wrapper: Arc<Wrapper<P, B>>,
+    /// Weak: a plugin may keep its `GuiContext` (to be edited from elsewhere, say), and with a
+    /// strong reference it would keep itself alive for good.
+    pub(super) wrapper: std::sync::Weak<Wrapper<P, B>>,
     #[cfg(debug_assertions)]
     pub(super) param_gesture_checker:
         atomic_refcell::AtomicRefCell<crate::wrapper::util::context_checks::ParamGestureChecker>,
@@ -105,15 +106,22 @@ impl<P: Plugin, B: Backend<P>> GuiContext for WrapperGuiContext<P, B> {
     }
 
     fn request_resize(&self) -> bool {
-        self.wrapper.request_resize();
+        let Some(wrapper) = self.wrapper.upgrade() else {
+            return false;
+        };
+        wrapper.request_resize();
         true
     }
 
     unsafe fn raw_begin_set_parameter(&self, _param: ParamPtr) {
+        #[cfg(debug_assertions)]
+        let Some(wrapper) = self.wrapper.upgrade() else {
+            return;
+        };
         // Since there's no automation being recorded here, gestures don't mean anything
 
         #[cfg(debug_assertions)]
-        match self.wrapper.param_id_from_ptr(_param) {
+        match wrapper.param_id_from_ptr(_param) {
             Some(param_id) => self
                 .param_gesture_checker
                 .borrow_mut()
@@ -125,10 +133,13 @@ impl<P: Plugin, B: Backend<P>> GuiContext for WrapperGuiContext<P, B> {
     }
 
     unsafe fn raw_set_parameter_normalized(&self, param: ParamPtr, normalized: f32) {
-        self.wrapper.set_parameter(param, normalized);
+        let Some(wrapper) = self.wrapper.upgrade() else {
+            return;
+        };
+        wrapper.set_parameter(param, normalized);
 
         #[cfg(debug_assertions)]
-        match self.wrapper.param_id_from_ptr(param) {
+        match wrapper.param_id_from_ptr(param) {
             Some(param_id) => self
                 .param_gesture_checker
                 .borrow_mut()
@@ -141,7 +152,11 @@ impl<P: Plugin, B: Backend<P>> GuiContext for WrapperGuiContext<P, B> {
 
     unsafe fn raw_end_set_parameter(&self, _param: ParamPtr) {
         #[cfg(debug_assertions)]
-        match self.wrapper.param_id_from_ptr(_param) {
+        let Some(wrapper) = self.wrapper.upgrade() else {
+            return;
+        };
+        #[cfg(debug_assertions)]
+        match wrapper.param_id_from_ptr(_param) {
             Some(param_id) => self
                 .param_gesture_checker
                 .borrow_mut()
@@ -153,10 +168,20 @@ impl<P: Plugin, B: Backend<P>> GuiContext for WrapperGuiContext<P, B> {
     }
 
     fn get_state(&self) -> crate::wrapper::state::PluginState {
-        self.wrapper.get_state_object()
+        let Some(wrapper) = self.wrapper.upgrade() else {
+            return crate::wrapper::state::PluginState {
+                version: String::new(),
+                params: Default::default(),
+                fields: Default::default(),
+            };
+        };
+        wrapper.get_state_object()
     }
 
     fn set_state(&self, state: crate::wrapper::state::PluginState) {
-        self.wrapper.set_state_object_from_gui(state)
+        let Some(wrapper) = self.wrapper.upgrade() else {
+            return;
+        };
+        wrapper.set_state_object_from_gui(state)
     }
 }

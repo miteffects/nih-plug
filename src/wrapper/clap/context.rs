@@ -4,7 +4,6 @@ use clap_sys::id::{clap_id, CLAP_INVALID_ID};
 use clap_sys::string_sizes::CLAP_NAME_SIZE;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 
 use super::wrapper::{OutputParamEvent, Task, Wrapper};
 use crate::event_loop::EventLoop;
@@ -48,7 +47,9 @@ pub(crate) struct WrapperProcessContext<'a, P: ClapPlugin> {
 /// [`Editor::spawn()`][crate::prelude::Editor::spawn()] so it can interact with the rest of the plugin and
 /// with the host for things like setting parameters.
 pub(crate) struct WrapperGuiContext<P: ClapPlugin> {
-    pub(super) wrapper: Arc<Wrapper<P>>,
+    /// Weak: a plugin may keep its `GuiContext` (to be edited from elsewhere, say), and with a
+    /// strong reference it would keep itself alive for good.
+    pub(super) wrapper: std::sync::Weak<Wrapper<P>>,
     #[cfg(debug_assertions)]
     pub(super) param_gesture_checker:
         atomic_refcell::AtomicRefCell<crate::wrapper::util::context_checks::ParamGestureChecker>,
@@ -134,16 +135,21 @@ impl<P: ClapPlugin> GuiContext for WrapperGuiContext<P> {
     }
 
     fn request_resize(&self) -> bool {
-        self.wrapper.request_resize()
+        let Some(wrapper) = self.wrapper.upgrade() else {
+            return false;
+        };
+        wrapper.request_resize()
     }
 
     // All of these functions are supposed to be called from the main thread, so we'll put some
     // trust in the caller and assume that this is indeed the case
     unsafe fn raw_begin_set_parameter(&self, param: ParamPtr) {
-        match self.wrapper.param_ptr_to_hash.get(&param) {
+        let Some(wrapper) = self.wrapper.upgrade() else {
+            return;
+        };
+        match wrapper.param_ptr_to_hash.get(&param) {
             Some(hash) => {
-                let success = self
-                    .wrapper
+                let success = wrapper
                     .queue_parameter_event(OutputParamEvent::BeginGesture { param_hash: *hash });
 
                 nih_debug_assert!(
@@ -156,7 +162,7 @@ impl<P: ClapPlugin> GuiContext for WrapperGuiContext<P> {
         }
 
         #[cfg(debug_assertions)]
-        match self.wrapper.param_id_from_ptr(param) {
+        match wrapper.param_id_from_ptr(param) {
             Some(param_id) => self
                 .param_gesture_checker
                 .borrow_mut()
@@ -168,7 +174,10 @@ impl<P: ClapPlugin> GuiContext for WrapperGuiContext<P> {
     }
 
     unsafe fn raw_set_parameter_normalized(&self, param: ParamPtr, normalized: f32) {
-        match self.wrapper.param_ptr_to_hash.get(&param) {
+        let Some(wrapper) = self.wrapper.upgrade() else {
+            return;
+        };
+        match wrapper.param_ptr_to_hash.get(&param) {
             Some(hash) => {
                 // We queue the parameter change event here, and it will be sent to the host either
                 // at the end of the current processing cycle or after requesting an explicit flush
@@ -176,8 +185,7 @@ impl<P: ClapPlugin> GuiContext for WrapperGuiContext<P> {
                 // be changed when the output event is written to prevent changing parameter values
                 // in the middle of processing audio.
                 let clap_plain_value = normalized as f64 * param.step_count().unwrap_or(1) as f64;
-                let success = self
-                    .wrapper
+                let success = wrapper
                     .queue_parameter_event(OutputParamEvent::SetValue {
                         param_hash: *hash,
                         clap_plain_value,
@@ -193,7 +201,7 @@ impl<P: ClapPlugin> GuiContext for WrapperGuiContext<P> {
         }
 
         #[cfg(debug_assertions)]
-        match self.wrapper.param_id_from_ptr(param) {
+        match wrapper.param_id_from_ptr(param) {
             Some(param_id) => self
                 .param_gesture_checker
                 .borrow_mut()
@@ -205,10 +213,12 @@ impl<P: ClapPlugin> GuiContext for WrapperGuiContext<P> {
     }
 
     unsafe fn raw_end_set_parameter(&self, param: ParamPtr) {
-        match self.wrapper.param_ptr_to_hash.get(&param) {
+        let Some(wrapper) = self.wrapper.upgrade() else {
+            return;
+        };
+        match wrapper.param_ptr_to_hash.get(&param) {
             Some(hash) => {
-                let success = self
-                    .wrapper
+                let success = wrapper
                     .queue_parameter_event(OutputParamEvent::EndGesture { param_hash: *hash });
 
                 nih_debug_assert!(
@@ -221,7 +231,7 @@ impl<P: ClapPlugin> GuiContext for WrapperGuiContext<P> {
         }
 
         #[cfg(debug_assertions)]
-        match self.wrapper.param_id_from_ptr(param) {
+        match wrapper.param_id_from_ptr(param) {
             Some(param_id) => self
                 .param_gesture_checker
                 .borrow_mut()
@@ -233,11 +243,21 @@ impl<P: ClapPlugin> GuiContext for WrapperGuiContext<P> {
     }
 
     fn get_state(&self) -> crate::wrapper::state::PluginState {
-        self.wrapper.get_state_object()
+        let Some(wrapper) = self.wrapper.upgrade() else {
+            return crate::wrapper::state::PluginState {
+                version: String::new(),
+                params: Default::default(),
+                fields: Default::default(),
+            };
+        };
+        wrapper.get_state_object()
     }
 
     fn set_state(&self, state: crate::wrapper::state::PluginState) {
-        self.wrapper.set_state_object_from_gui(state)
+        let Some(wrapper) = self.wrapper.upgrade() else {
+            return;
+        };
+        wrapper.set_state_object_from_gui(state)
     }
 }
 

@@ -377,7 +377,7 @@ impl<P: Vst3Plugin> WrapperInner<P> {
 
     pub fn make_gui_context(self: Arc<Self>) -> Arc<WrapperGuiContext<P>> {
         Arc::new(WrapperGuiContext {
-            inner: self,
+            inner: Arc::downgrade(&self),
             #[cfg(debug_assertions)]
             param_gesture_checker: Default::default(),
         })

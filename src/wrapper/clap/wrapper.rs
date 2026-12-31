@@ -772,7 +772,7 @@ impl<P: ClapPlugin> Wrapper<P> {
 
     fn make_gui_context(self: Arc<Self>) -> Arc<WrapperGuiContext<P>> {
         Arc::new(WrapperGuiContext {
-            wrapper: self,
+            wrapper: Arc::downgrade(&self),
             #[cfg(debug_assertions)]
             param_gesture_checker: Default::default(),
         })
