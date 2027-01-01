@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use crate::params::internals::ParamPtr;
 use crate::prelude::{
     AsyncExecutor, AudioIOLayout, AuxiliaryBuffers, Buffer, BufferConfig, ProcessMode, Editor, InitContext,
     MidiConfig, Params, PluginState, ProcessContext, SysExMessage,
@@ -171,6 +172,14 @@ pub trait Plugin: Default + Send + 'static {
         None
     }
 
+    /// Lets MIDI controllers move the plugin's parameters (MIDI learn). With this set the plugin has
+    /// a MIDI input even if [`MIDI_INPUT`][Self::MIDI_INPUT] is [`MidiConfig::None`], for controllers
+    /// only: in VST3 those come without their channel (always 0), through 128 hidden parameters.
+    /// Asked for once, when the plugin is created.
+    fn midi_controllers(&self) -> Option<Arc<dyn MidiControllers>> {
+        None
+    }
+
     /// A function the wrapper calls on the main thread with the track the plugin sits on (its
     /// name and colour, as far as the host says them), once the host has told it and whenever it
     /// changes: CLAP's `track-info`, VST3's `IInfoListener`. The function must not lock anything
@@ -273,6 +282,15 @@ pub trait Plugin: Default + Send + 'static {
     /// `initialize()` may be called more than once before `deactivate()` is called, for instance
     /// when restoring state while the plugin is still activate.
     fn deactivate(&mut self) {}
+}
+
+/// Which parameters MIDI controllers move ([`Plugin::midi_controllers()`]).
+pub trait MidiControllers: Send + Sync {
+    /// A controller (0 to 127) moved to `value`, 0 to 1. The parameter it stands for and that
+    /// parameter's new normalized value are set at the controller's own sample and told to the host;
+    /// with `None` the event goes on to the plugin, if that takes MIDI CCs. Called on the audio
+    /// thread: no allocations, no locks. The parameter must be one of the plugin's own.
+    fn moved(&self, channel: u8, cc: u8, value: f32) -> Option<(ParamPtr, f32)>;
 }
 
 /// The track a plugin sits on, as the host tells it ([`Plugin::track_info_listener()`]).

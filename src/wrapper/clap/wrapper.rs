@@ -198,6 +198,8 @@ pub struct Wrapper<P: ClapPlugin> {
     clap_plugin_latency: clap_plugin_latency,
     host_latency: AtomicRefCell<Option<ClapPtr<clap_host_latency>>>,
 
+    /// The parameters MIDI controllers move ([`Plugin::midi_controllers()`]).
+    midi_controllers: Option<Arc<dyn crate::prelude::MidiControllers>>,
     /// The plugin's track-info listener ([`Plugin::track_info_listener()`]), and the host's
     /// track-info extension (queried in `init()`).
     track_info_listener: Option<Arc<dyn Fn(&crate::prelude::TrackInfo) + Send + Sync>>,
@@ -479,6 +481,7 @@ impl<P: ClapPlugin> Wrapper<P> {
         // we'll calculate from the string ID specified by the plugin. These parameters should also
         // remain in the same order as the one returned by the plugin.
         let params = plugin.params();
+        let midi_controllers = plugin.midi_controllers();
         let track_info_listener = plugin.track_info_listener();
         let extension_context = plugin.clap_extension_context() as usize;
         let param_id_hashes_ptrs_groups: Vec<_> = params
@@ -656,6 +659,7 @@ impl<P: ClapPlugin> Wrapper<P> {
             },
             host_latency: AtomicRefCell::new(None),
 
+            midi_controllers,
             track_info_listener,
             extension_context,
             clap_plugin_track_info: clap_plugin_track_info {
@@ -806,6 +810,25 @@ impl<P: ClapPlugin> Wrapper<P> {
             .get(&param)
             .and_then(|hash| self.param_id_by_hash.get(hash))
             .map(|s| s.as_str())
+    }
+
+    /// Whether the plugin has a note input port.
+    fn has_midi_input(&self) -> bool {
+        P::MIDI_INPUT >= MidiConfig::Basic || self.midi_controllers.is_some()
+    }
+
+    /// The parameter a moved controller stands for, as hash and normalized value.
+    fn controlled(&self, midi: &[u8; 3]) -> Option<(u32, f32)> {
+        if midi[0] & 0xf0 != 0xb0 {
+            return None;
+        }
+        let controllers = self.midi_controllers.as_ref()?;
+        let value = (midi[2] & 0x7f) as f32 / 127.0;
+        let (param, normalized) = controllers.moved(midi[0] & 0x0f, midi[1] & 0x7f, value)?;
+        let hash = *self.param_ptr_to_hash.get(&param)?;
+        // SAFETY: a parameter of this plugin, or it would have no hash.
+        let normalized = unsafe { param.preview_normalized(param.preview_plain(normalized)) };
+        Some((hash, normalized))
     }
 
     /// Queue a parameter output event to be sent to the host at the end of the audio processing
@@ -1681,6 +1704,26 @@ impl<P: ClapPlugin> Wrapper<P> {
                 // messages to stay consistent with the VST3 wrapper.
                 let event = &*(event as *const clap_event_midi);
 
+                if let Some((param_hash, normalized)) = self.controlled(&event.data) {
+                    // A controller that stands for a parameter: as if the host had moved it, and
+                    // the host is told, as of a knob turned in the editor.
+                    let steps = self.param_by_hash[&param_hash].step_count().unwrap_or(1);
+                    let clap_plain_value = normalized as f64 * steps as f64;
+                    self.update_plain_value_by_hash(
+                        param_hash,
+                        ClapParamUpdate::PlainValueSet(clap_plain_value),
+                        self.current_buffer_config.load().map(|c| c.sample_rate),
+                    );
+                    for event in [
+                        OutputParamEvent::BeginGesture { param_hash },
+                        OutputParamEvent::SetValue { param_hash, clap_plain_value },
+                        OutputParamEvent::EndGesture { param_hash },
+                    ] {
+                        let _ = self.output_parameter_events.push(event);
+                    }
+                    return;
+                }
+
                 match NoteEvent::from_midi(timing, &event.data) {
                     Ok(
                         note_event @ (NoteEvent::NoteOn { .. }
@@ -2144,6 +2187,11 @@ impl<P: ClapPlugin> Wrapper<P> {
                                                 .poly_mod_ids_by_hash
                                                 .contains_key(&next_event.param_id))
                                     }
+                                    // A controller that moves a parameter is such a change too
+                                    (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI) => {
+                                        let next_event = &*(next_event as *const clap_event_midi);
+                                        wrapper.controlled(&next_event.data).is_some()
+                                    }
                                     _ => false,
                                 }
                             } else {
@@ -2463,7 +2511,7 @@ impl<P: ClapPlugin> Wrapper<P> {
         {
             &wrapper.clap_plugin_track_info as *const _ as *const c_void
         } else if id == CLAP_EXT_NOTE_PORTS
-            && (P::MIDI_INPUT >= MidiConfig::Basic || P::MIDI_OUTPUT >= MidiConfig::Basic)
+            && (wrapper.has_midi_input() || P::MIDI_OUTPUT >= MidiConfig::Basic)
         {
             &wrapper.clap_plugin_note_ports as *const _ as *const c_void
         } else if id == CLAP_EXT_PARAMS {
@@ -3037,22 +3085,28 @@ impl<P: ClapPlugin> Wrapper<P> {
         wrapper.current_latency.load(Ordering::SeqCst)
     }
 
-    unsafe extern "C" fn ext_note_ports_count(_plugin: *const clap_plugin, is_input: bool) -> u32 {
+    unsafe extern "C" fn ext_note_ports_count(plugin: *const clap_plugin, is_input: bool) -> u32 {
+        check_null_ptr!(0, plugin, (*plugin).plugin_data);
+        let wrapper = &*((*plugin).plugin_data as *const Self);
+
         match is_input {
-            true if P::MIDI_INPUT >= MidiConfig::Basic => 1,
+            true if wrapper.has_midi_input() => 1,
             false if P::MIDI_OUTPUT >= MidiConfig::Basic => 1,
             _ => 0,
         }
     }
 
     unsafe extern "C" fn ext_note_ports_get(
-        _plugin: *const clap_plugin,
+        plugin: *const clap_plugin,
         index: u32,
         is_input: bool,
         info: *mut clap_note_port_info,
     ) -> bool {
+        check_null_ptr!(false, plugin, (*plugin).plugin_data, info);
+        let wrapper = &*((*plugin).plugin_data as *const Self);
+
         match (index, is_input) {
-            (0, true) if P::MIDI_INPUT >= MidiConfig::Basic => {
+            (0, true) if wrapper.has_midi_input() => {
                 *info = std::mem::zeroed();
 
                 let info = &mut *info;
@@ -3061,6 +3115,11 @@ impl<P: ClapPlugin> Wrapper<P> {
                 // TODO: Implement MPE (would just be a toggle for the plugin to expose it) and MIDI2
                 info.supported_dialects = CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI;
                 info.preferred_dialect = CLAP_NOTE_DIALECT_CLAP;
+                if P::MIDI_INPUT < MidiConfig::Basic {
+                    // Controllers only, and those exist in the MIDI dialect alone
+                    info.supported_dialects = CLAP_NOTE_DIALECT_MIDI;
+                    info.preferred_dialect = CLAP_NOTE_DIALECT_MIDI;
+                }
                 strlcpy(&mut info.name, "Note Input");
 
                 true

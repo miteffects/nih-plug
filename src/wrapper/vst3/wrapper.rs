@@ -24,9 +24,9 @@ use widestring::U16CStr;
 use super::inner::{ProcessEvent, Task, WrapperInner};
 use super::note_expressions::{self, NoteExpressionController};
 use super::util::{
-    u16strlcpy, VstPtr, VST3_MIDI_CCS, VST3_MIDI_NUM_PARAMS, VST3_MIDI_PARAMS_START,
+    u16strlcpy, VstPtr, VST3_MIDI_CCS, VST3_LEARN_NUM_PARAMS, VST3_MIDI_PARAMS_START,
 };
-use super::util::{VST3_MIDI_CHANNELS, VST3_MIDI_PARAMS_END};
+use super::util::VST3_MIDI_CHANNELS;
 use super::view::WrapperView;
 use crate::prelude::{
     AuxiliaryBuffers, BufferConfig, MidiConfig, NoteEvent, ParamFlags, ProcessMode, ProcessStatus,
@@ -149,7 +149,7 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
             }
             x if x == vst3_sys::vst::MediaTypes::kEvent as i32
                 && dir == vst3_sys::vst::BusDirections::kInput as i32
-                && P::MIDI_INPUT >= MidiConfig::Basic =>
+                && self.inner.has_midi_input() =>
             {
                 1
             }
@@ -256,7 +256,7 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
             (t, d, 0)
                 if t == vst3_sys::vst::MediaTypes::kEvent as i32
                     && d == vst3_sys::vst::BusDirections::kInput as i32
-                    && P::MIDI_INPUT >= MidiConfig::Basic =>
+                    && self.inner.has_midi_input() =>
             {
                 *info = mem::zeroed();
 
@@ -379,7 +379,7 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
             (t, d, 0)
                 if t == vst3_sys::vst::MediaTypes::kEvent as i32
                     && d == vst3_sys::vst::BusDirections::kInput as i32
-                    && P::MIDI_INPUT >= MidiConfig::Basic =>
+                    && self.inner.has_midi_input() =>
             {
                 kResultOk
             }
@@ -543,11 +543,7 @@ impl<P: Vst3Plugin> IEditController for Wrapper<P> {
 
     unsafe fn get_parameter_count(&self) -> i32 {
         // We need to add a whole bunch of parameters if the plugin accepts MIDI CCs
-        if P::MIDI_INPUT >= MidiConfig::MidiCCs {
-            self.inner.param_hashes.len() as i32 + VST3_MIDI_NUM_PARAMS as i32
-        } else {
-            self.inner.param_hashes.len() as i32
-        }
+        self.inner.param_hashes.len() as i32 + self.inner.num_midi_params() as i32
     }
 
     unsafe fn get_parameter_info(
@@ -557,7 +553,7 @@ impl<P: Vst3Plugin> IEditController for Wrapper<P> {
     ) -> tresult {
         check_null_ptr!(info);
 
-        if param_index < 0 || param_index > self.get_parameter_count() {
+        if param_index < 0 || param_index >= self.get_parameter_count() {
             return kInvalidArgument;
         }
 
@@ -567,7 +563,7 @@ impl<P: Vst3Plugin> IEditController for Wrapper<P> {
         // If the parameter is a generated MIDI CC/channel pressure/pitch bend then it needs to be
         // handled separately
         let num_actual_params = self.inner.param_hashes.len() as i32;
-        if P::MIDI_INPUT >= MidiConfig::MidiCCs && param_index >= num_actual_params {
+        if param_index >= num_actual_params {
             let midi_param_relative_idx = (param_index - num_actual_params) as u32;
             // This goes up to 130 for the 128 CCs followed by channel pressure and pitch bend
             let midi_cc = midi_param_relative_idx % VST3_MIDI_CCS;
@@ -577,6 +573,7 @@ impl<P: Vst3Plugin> IEditController for Wrapper<P> {
                 128 => format!("MIDI Ch. {} Channel Pressure", midi_channel + 1),
                 // kPitchBend
                 129 => format!("MIDI Ch. {} Pitch Bend", midi_channel + 1),
+                n if P::MIDI_INPUT < MidiConfig::MidiCCs => format!("MIDI CC {n}"),
                 n => format!("MIDI Ch. {} CC {}", midi_channel + 1, n),
             };
 
@@ -1046,10 +1043,52 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
 
                                 // MIDI CC messages, channel pressure, and pitch bend are also sent
                                 // as parameter changes
-                                if P::MIDI_INPUT >= MidiConfig::MidiCCs
-                                    && (VST3_MIDI_PARAMS_START..VST3_MIDI_PARAMS_END)
-                                        .contains(&param_hash)
-                                {
+                                let num_midi_params = self.inner.num_midi_params();
+                                let is_midi = (VST3_MIDI_PARAMS_START
+                                    ..VST3_MIDI_PARAMS_START + num_midi_params)
+                                    .contains(&param_hash);
+                                let controlled = if is_midi {
+                                    let idx = param_hash - VST3_MIDI_PARAMS_START;
+                                    match (idx % VST3_MIDI_CCS, idx / VST3_MIDI_CCS) {
+                                        (cc @ 0..=127, channel) => {
+                                            self.inner.controlled(channel as u8, cc as u8, value)
+                                        }
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some((hash, normalized_value)) = controlled {
+                                    // A controller that stands for a parameter: as if the host
+                                    // had moved it, and the host is told.
+                                    if P::SAMPLE_ACCURATE_AUTOMATION {
+                                        process_events.push(ProcessEvent::ParameterChange {
+                                            timing,
+                                            hash,
+                                            normalized_value,
+                                        });
+                                    } else {
+                                        self.inner.set_normalized_value_by_hash(
+                                            hash,
+                                            normalized_value,
+                                            Some(sample_rate),
+                                        );
+                                    }
+                                    if let Some(changes) = data.output_param_changes.upgrade() {
+                                        let mut index = 0;
+                                        if let Some(queue) =
+                                            changes.add_parameter_data(&hash, &mut index).upgrade()
+                                        {
+                                            queue.add_point(
+                                                timing as i32,
+                                                normalized_value as f64,
+                                                &mut index,
+                                            );
+                                        }
+                                    }
+                                } else if is_midi && P::MIDI_INPUT < MidiConfig::MidiCCs {
+                                    // A controller nobody listens to
+                                } else if is_midi {
                                     let midi_param_relative_idx =
                                         param_hash - VST3_MIDI_PARAMS_START;
                                     // This goes up to 130 for the 128 CCs followed by channel pressure and pitch bend
@@ -1720,13 +1759,18 @@ impl<P: Vst3Plugin> IMidiMapping for Wrapper<P> {
         midi_cc_number: vst3_com::vst::CtrlNumber,
         param_id: *mut vst3_com::vst::ParamID,
     ) -> tresult {
-        if P::MIDI_INPUT < MidiConfig::MidiCCs
+        // A plugin that takes controllers only for its parameters has no channel pressure or pitch
+        // bend, and one parameter for all channels
+        let only_learn = P::MIDI_INPUT < MidiConfig::MidiCCs;
+        let num_ccs = if only_learn { VST3_LEARN_NUM_PARAMS } else { VST3_MIDI_CCS };
+        if self.inner.num_midi_params() == 0
             || bus_index != 0
             || !(0..VST3_MIDI_CHANNELS as i16).contains(&channel)
-            || !(0..VST3_MIDI_CCS as i16).contains(&midi_cc_number)
+            || !(0..num_ccs as i16).contains(&midi_cc_number)
         {
             return kResultFalse;
         }
+        let channel = if only_learn { 0 } else { channel };
 
         check_null_ptr!(param_id);
 

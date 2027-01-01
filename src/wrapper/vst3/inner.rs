@@ -12,7 +12,10 @@ use vst3_sys::vst::{IComponentHandler, RestartFlags};
 use super::context::{WrapperGuiContext, WrapperInitContext, WrapperProcessContext};
 use super::note_expressions::NoteExpressionController;
 use super::param_units::ParamUnits;
-use super::util::{ObjectPtr, VstPtr, VST3_MIDI_PARAMS_END, VST3_MIDI_PARAMS_START};
+use super::util::{
+    ObjectPtr, VstPtr, VST3_LEARN_NUM_PARAMS, VST3_MIDI_NUM_PARAMS, VST3_MIDI_PARAMS_END,
+    VST3_MIDI_PARAMS_START,
+};
 use super::view::WrapperView;
 use crate::event_loop::{EventLoop, MainThreadExecutor, OsEventLoop};
 use crate::prelude::{
@@ -32,6 +35,9 @@ pub(crate) struct WrapperInner<P: Vst3Plugin> {
     pub plugin: Mutex<P>,
     /// The plugin's background task executor closure.
     pub task_executor: Mutex<TaskExecutor<P>>,
+    /// The parameters MIDI controllers move
+    /// ([`Plugin::midi_controllers()`][crate::prelude::Plugin::midi_controllers()]).
+    pub midi_controllers: Option<Arc<dyn crate::prelude::MidiControllers>>,
     /// The plugin's track-info listener ([`Plugin::track_info_listener()`][crate::prelude::Plugin::track_info_listener()]).
     pub track_info_listener: Option<Arc<dyn Fn(&crate::prelude::TrackInfo) + Send + Sync>>,
     /// [`Vst3Plugin::vst3_extension_context()`], asked once at creation.
@@ -194,6 +200,31 @@ pub enum ProcessEvent<P: Plugin> {
 }
 
 impl<P: Vst3Plugin> WrapperInner<P> {
+    /// How many hidden parameters stand for MIDI controllers.
+    pub fn num_midi_params(&self) -> u32 {
+        if P::MIDI_INPUT >= MidiConfig::MidiCCs {
+            VST3_MIDI_NUM_PARAMS
+        } else if self.midi_controllers.is_some() {
+            VST3_LEARN_NUM_PARAMS
+        } else {
+            0
+        }
+    }
+
+    /// Whether the plugin has an event input.
+    pub fn has_midi_input(&self) -> bool {
+        P::MIDI_INPUT >= MidiConfig::Basic || self.midi_controllers.is_some()
+    }
+
+    /// The parameter a moved controller stands for, as hash and normalized value.
+    pub fn controlled(&self, channel: u8, cc: u8, value: f32) -> Option<(u32, f32)> {
+        let (param, normalized) = self.midi_controllers.as_ref()?.moved(channel, cc, value)?;
+        let hash = *self.param_ptr_to_hash.get(&param)?;
+        // SAFETY: a parameter of this plugin, or it would have no hash.
+        let normalized = unsafe { param.preview_normalized(param.preview_plain(normalized)) };
+        Some((hash, normalized))
+    }
+
     /// Tells the plugin of a process mode it was not initialized with. On the audio thread.
     pub fn tell_process_mode(&self, plugin: &mut P) {
         let mode = self.current_process_mode.load();
@@ -217,6 +248,7 @@ impl<P: Vst3Plugin> WrapperInner<P> {
         // we'll calculate from the string ID specified by the plugin. These parameters should also
         // remain in the same order as the one returned by the plugin.
         let params = plugin.params();
+        let midi_controllers = plugin.midi_controllers();
         let track_info_listener = plugin.track_info_listener();
         let extension_context = plugin.vst3_extension_context() as usize;
         let param_id_hashes_ptrs_groups: Vec<_> = params
@@ -300,6 +332,7 @@ impl<P: Vst3Plugin> WrapperInner<P> {
             editor: AtomicRefCell::new(None),
 
             component_handler: AtomicRefCell::new(None),
+            midi_controllers,
             track_info_listener,
             extension_context,
 

@@ -19,6 +19,11 @@ pub const VST3_MIDI_PARAMS_START: u32 = VST3_MIDI_PARAMS_END - VST3_MIDI_NUM_PAR
 /// The (exclusive) end of the MIDI CC parameter range. Anything above this is reserved by the host.
 pub const VST3_MIDI_PARAMS_END: u32 = 1 << 31;
 
+/// The controllers a plugin gets that takes them only for its parameters
+/// ([`Plugin::midi_controllers()`][crate::prelude::Plugin::midi_controllers()]): one hidden parameter
+/// each, for all channels, at the start of the range above.
+pub const VST3_LEARN_NUM_PARAMS: u32 = 128;
+
 /// Early exit out of a VST3 function when one of the passed pointers is null
 macro_rules! check_null_ptr {
     ($ptr:expr $(, $ptrs:expr)* $(, )?) => {
