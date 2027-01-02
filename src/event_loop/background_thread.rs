@@ -93,16 +93,25 @@ impl<T: Send + 'static, E: MainThreadExecutor<T> + 'static> WorkerThread<T, E> {
 
 impl<T, E> Drop for WorkerThread<T, E> {
     fn drop(&mut self) {
-        // The thread is shut down and joined when the handle is dropped
-        self.tasks_sender
-            .send(Message::Shutdown)
-            .expect("Failed while sending worker thread shutdown request");
-        self.join_handle
-            .take()
-            // Only possible if the WorkerThread got dropped twice, somehow?
-            .expect("Missing Worker thread JoinHandle")
-            .join()
-            .expect("Worker thread panicked");
+        // The thread is shut down and joined when the handle is dropped. None of this may panic:
+        // it runs while the host removes a plugin.
+        let Some(join_handle) = self.join_handle.take() else {
+            return;
+        };
+
+        // The last plugin instance may go while the worker itself holds it, for the length of one
+        // task. The worker cannot wait for itself. It ends at this message, or, if the queue is
+        // full, once it finds the sender gone.
+        if join_handle.thread().id() == thread::current().id() {
+            let _ = self.tasks_sender.try_send(Message::Shutdown);
+            return;
+        }
+
+        // Fails only if the worker has ended already, because a task panicked
+        let _ = self.tasks_sender.send(Message::Shutdown);
+        if join_handle.join().is_err() {
+            nih_debug_assert_failure!("The background worker thread panicked");
+        }
     }
 }
 
@@ -146,12 +155,9 @@ where
         match tasks_receiver.recv() {
             Ok(Message::Task((task, executor))) => match executor.upgrade() {
                 Some(e) => e.execute(task, true),
+                // That instance is gone, but the worker is shared with others that are not
                 None => {
-                    nih_trace!(
-                        "Received a new task but the executor is no longer alive, shutting down \
-                         worker"
-                    );
-                    return;
+                    nih_trace!("Received a new task but the executor is no longer alive");
                 }
             },
             Ok(Message::Shutdown) => return,
